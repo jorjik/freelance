@@ -6,8 +6,10 @@ import asyncio
 import os
 import sys
 import time
+from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
 
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "test-token")
 os.environ.setdefault("TELEGRAM_API_ID", "1")
@@ -426,6 +428,14 @@ class TestRateLimitHandling:
         assert post.await_count == 1  # ни ожидания, ни повторов
         assert is_quota_paused()
         assert "Суточный лимит" in callback.await_args.args[0]
+        assert "до завтра" in callback.await_args.args[0]
+        assert quota_cooldown_remaining() > 299
+
+    def test_next_daily_limit_check_is_next_day_morning(self):
+        now = datetime(2026, 12, 17, 15, 0, tzinfo=ZoneInfo("Europe/Kyiv"))
+        retry_at = llm.next_daily_limit_check(now)
+        assert retry_at.date() == date(2026, 12, 18)
+        assert (retry_at.hour, retry_at.minute) == (0, 5)
 
     async def test_daily_limit_short_wait_is_retried(self):
         # Окно скользящее: если провайдер просит подождать минуту, ждём

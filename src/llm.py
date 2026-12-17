@@ -3,7 +3,9 @@ import json
 import logging
 import time
 from collections import deque
+from datetime import datetime, timedelta
 from typing import Any, Callable, Optional
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -83,7 +85,10 @@ MAX_RATE_LIMIT_WAIT_SECONDS = 60.0
 # фильтрацию, а пропущенные посты потом добирает догон.
 MAX_RETRY_AFTER_SECONDS = 3600.0
 MAX_DAILY_WAIT_SECONDS = 60.0
-DAILY_LIMIT_COOLDOWN_SECONDS = 900  # 15 минут
+# Суточный лимит провайдера не восстанавливается за минуты: возобновляем
+# проверку на следующий день, с небольшим запасом после полуночи.
+USER_TZ = ZoneInfo("Europe/Kyiv")
+DAILY_LIMIT_RETRY_BUFFER_SECONDS = 300  # 5 минут после полуночи
 # gpt-oss-120b тратит бюджет на reasoning. reasoning_effort=low проверен на
 # живой модели: 436 -> 237 токенов на вызов при том же JSON-решении.
 REASONING_EFFORT = "low"
@@ -116,6 +121,26 @@ def quota_cooldown_remaining() -> float:
     """Seconds left of the quota cooldown (0 if not cooling down)."""
     remaining = _quota_cooldown_until - time.time()
     return max(0.0, remaining)
+
+
+def next_daily_limit_check(now: Optional[datetime] = None) -> datetime:
+    """Когда снова пробовать LLM после суточного лимита — следующий день."""
+    current = now.astimezone(USER_TZ) if now else datetime.now(USER_TZ)
+    tomorrow = current.date() + timedelta(days=1)
+    midnight = datetime(
+        tomorrow.year, tomorrow.month, tomorrow.day, tzinfo=USER_TZ
+    )
+    return midnight + timedelta(seconds=DAILY_LIMIT_RETRY_BUFFER_SECONDS)
+
+
+def format_cooldown(seconds: float) -> str:
+    """Длительность паузы в читаемом виде: «5 ч 12 мин» вместо минут."""
+    total = max(0, int(seconds))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours} ч {minutes} мин"
+    return f"{minutes} мин {secs} с"
 
 
 async def _notify_admin(message: str, force: bool = False) -> None:
@@ -392,11 +417,16 @@ async def _call_llm_with_retry(payload: dict, max_retries: int = 3) -> dict:
                         # Суточный бюджет выжран: ждать в реальном времени
                         # нечего, посты будут падать один за другим.
                         logger.warning("LLM API 429 (суточный лимит): %s", reason)
+                        retry_at = next_daily_limit_check()
+                        cooldown = max(
+                            1,
+                            int((retry_at - datetime.now(USER_TZ)).total_seconds()),
+                        )
                         await _arm_quota_cooldown(
-                            DAILY_LIMIT_COOLDOWN_SECONDS,
+                            cooldown,
                             "🔴 Суточный лимит токенов LLM исчерпан "
-                            f"({reason})\nФильтрация приостановлена на "
-                            f"{DAILY_LIMIT_COOLDOWN_SECONDS // 60} мин.",
+                            f"({reason})\nФильтрация приостановлена до завтра — "
+                            f"проверка в {retry_at:%H:%M}.",
                         )
                         # Не HTTPStatusError: админу уже ушло понятное
                         # уведомление, повторять его из парсера не нужно.
@@ -453,9 +483,9 @@ async def _call_llm_with_retry(payload: dict, max_retries: int = 3) -> dict:
 
 async def judge_vacancy(text: str, filter_rules: dict) -> dict:
     if is_quota_paused():
-        remaining = int(quota_cooldown_remaining())
         raise QuotaPausedError(
-            f"Фильтрация приостановлена: квота LLM исчерпана, осталось {remaining // 60} мин {remaining % 60} с"
+            "Фильтрация приостановлена: квота LLM исчерпана, "
+            f"осталось {format_cooldown(quota_cooldown_remaining())}"
         )
     prompt = (
         "Оцени вакансию ТОЛЬКО по критериям ниже.\n"

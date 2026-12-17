@@ -49,6 +49,7 @@ from src.db import (
 
 from src.llm import (
     QuotaPausedError,
+    format_cooldown,
     generate_response_text,
     get_llm_api_key,
     get_llm_model,
@@ -489,9 +490,10 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     lines = [f"Модель LLM: {settings.llm_model}"]
 
     if is_quota_paused():
-        remaining = int(quota_cooldown_remaining())
+        remaining = quota_cooldown_remaining()
         lines.append(
-            f"🔴 Квота: исчерпана, фильтрация на паузе ещё {remaining // 60} мин {remaining % 60} с"
+            "🔴 Квота: исчерпана, фильтрация на паузе ещё "
+            f"{format_cooldown(remaining)}"
         )
     else:
         lines.append("🟢 Квота: ок")
